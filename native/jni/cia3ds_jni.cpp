@@ -42,6 +42,49 @@ namespace {
 
 std::atomic<bool> g_cancel{false};
 
+// JNI's NewStringUTF only accepts "modified UTF-8". ctrtool/makerom output can
+// contain raw bytes straight from the file (e.g. the exheader code-set name),
+// and handing those to NewStringUTF aborts the process under CheckJNI (always
+// on in debuggable builds). Keep valid 1-3 byte sequences, replace 4-byte
+// sequences (not allowed in modified UTF-8) with '?', and show any other
+// stray byte as \xNN.
+std::string to_jni_safe_utf8(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    const auto *s = reinterpret_cast<const unsigned char *>(in.data());
+    const size_t n = in.size();
+    auto is_cont = [&](size_t i) { return i < n && (s[i] & 0xC0) == 0x80; };
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = s[i];
+        if (c >= 0x01 && c < 0x80) {
+            out.push_back((char)c);
+            i += 1;
+        } else if (c >= 0xC2 && c <= 0xDF && is_cont(i + 1)) {
+            out.append(in, i, 2);
+            i += 2;
+        } else if (c >= 0xE0 && c <= 0xEF && is_cont(i + 1) && is_cont(i + 2)
+                   && !(c == 0xE0 && s[i + 1] < 0xA0)) {
+            out.append(in, i, 3);
+            i += 3;
+        } else if (c >= 0xF0 && c <= 0xF4 && is_cont(i + 1) && is_cont(i + 2)
+                   && is_cont(i + 3)) {
+            out.push_back('?');
+            i += 4;
+        } else {
+            char buf[5];
+            snprintf(buf, sizeof(buf), "\\x%02X", c);
+            out.append(buf);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+jstring new_jstring_safe(JNIEnv *env, const std::string &s) {
+    return env->NewStringUTF(to_jni_safe_utf8(s).c_str());
+}
+
 enum class CiaKind {
     Game = 0,
     Demo = 1,
@@ -59,7 +102,7 @@ struct ProgressReporter {
 
     void post(int percent, const std::string &msg) const {
         if (!callback || !onProgress) return;
-        jstring jmsg = env->NewStringUTF(msg.c_str());
+        jstring jmsg = new_jstring_safe(env, msg);
         env->CallVoidMethod(callback, onProgress, (jint)percent, jmsg);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
@@ -76,7 +119,7 @@ struct SeedFetcher {
     std::string fetch(const std::string &tid_hex) const {
         std::string out;
         if (!callback || !onFetch) return out;
-        jstring jtid = env->NewStringUTF(tid_hex.c_str());
+        jstring jtid = new_jstring_safe(env, tid_hex);
         jbyteArray jbytes = (jbyteArray)env->CallObjectMethod(callback, onFetch, jtid);
         env->DeleteLocalRef(jtid);
         if (env->ExceptionCheck()) {
@@ -102,7 +145,7 @@ struct LogSink {
     void emit(const std::string &line) const {
         __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", line.c_str());
         if (!callback || !onLine) return;
-        jstring jline = env->NewStringUTF(line.c_str());
+        jstring jline = new_jstring_safe(env, line);
         env->CallVoidMethod(callback, onLine, jline);
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(jline);
@@ -1197,7 +1240,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         sink.emitf("[ctrtool decrypt-regions exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while decrypting NCCH regions for this partition.");
-            emit_region_help();
+            if (out.find("appears to be decrypted, contrary to header flags") != std::string::npos) {
+                // Header says encrypted, but ctrtool found plaintext data; any
+                // later region error means the file is in a mixed state.
+                sink.emit("This file is partly decrypted: its header says it is encrypted,");
+                sink.emit("but some of its data is already plain, and the rest (see the");
+                sink.emit("ctrtool error above) could not be read either way. This usually");
+                sink.emit("means another tool decrypted it only partway, or the dump is bad.");
+                sink.emit("Try a fresh dump or the original encrypted file.");
+            } else {
+                emit_region_help();
+            }
             return 9;
         }
 
@@ -1486,7 +1539,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     auto set_string = [&](const char *field, const std::string &val) {
         jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
-        jstring js = env->NewStringUTF(val.c_str());
+        jstring js = new_jstring_safe(env, val);
         env->SetObjectField(result, f, js);
         env->DeleteLocalRef(js);
     };
@@ -1503,6 +1556,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         env->DeleteLocalRef(arr);
     }
     return result;
+}
+
+// Header-only check used by folder batches to skip files without staging them.
+// Returns 1 if already decrypted, 0 if encrypted, -1 if the header could not be
+// read or was not recognised (caller should let the full engine decide).
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeSniffAlreadyDecrypted(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint inFd) {
+    SniffedMetadata sniffed;
+    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) return -1;
+    return sniffed.already_decrypted ? 1 : 0;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

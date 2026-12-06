@@ -42,7 +42,9 @@
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
 
     <string name="batch_title">Batch decrypt a folder</string>
-    <string name="batch_pick_folder">Choose source folder</string>
+    <string name="batch_pick_folder">Choose a folder</string>
+    <string name="batch_pick_folder_help">Decrypts every .cia/.3ds in the folder (not subfolders). Files that are already decrypted are skipped.</string>
+    <string name="batch_folder_summary">%1$d to decrypt, %2$d already decrypted</string>
     <string name="batch_pick_zip">Choose a .zip file</string>
     <string name="batch_pick_output_folder">Choose output folder</string>
     <string name="batch_zip_picked">Selected: %1$s</string>
@@ -50,7 +52,7 @@
     <string name="batch_zip_needs_output">Pick an output folder to continue.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_idle">No folder selected.</string>
-    <string name="batch_no_files">No .cia, .3ds or .zip files found in this folder.</string>
+    <string name="batch_no_files">No .cia or .3ds files found in this folder.</string>
     <string name="batch_zip_output_label">ZIP output</string>
     <string name="batch_zip_flat">No folder</string>
     <string name="batch_zip_grouped">Grouped</string>
@@ -60,6 +62,8 @@
     <string name="batch_progress">%1$d / %2$d</string>
     <string name="batch_cancel">Cancel</string>
     <string name="batch_format_fallback_warning">Non-game files (DLC, patches, system) will be saved as .cia regardless of the selected format.</string>
+    <string name="batch_save_log">Save log</string>
+    <string name="batch_copy_results">Copy</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="batch_overall_progress">Overall</string>
     <string name="batch_file_progress">Current file</string>

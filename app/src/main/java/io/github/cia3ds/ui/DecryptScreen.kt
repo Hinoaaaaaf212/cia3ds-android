@@ -6,10 +6,14 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.net.Uri
 import android.os.IBinder
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +75,8 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
+import io.github.cia3ds.service.BatchOutput
+import io.github.cia3ds.service.BatchResult
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
@@ -91,7 +97,16 @@ import java.io.File
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
-enum class InputMode { None, SingleFile, Zip }
+enum class InputMode { None, SingleFile, Zip, Folder }
+
+/** A .cia/.3ds file found at the top level of a picked folder. */
+data class FolderEntry(
+    val uri: Uri,
+    val name: String,
+    val sizeBytes: Long,
+    /** From a header-only check: true/false, or null if the header wasn't recognised. */
+    val alreadyDecrypted: Boolean?,
+)
 
 class DecryptUiState {
     var inputMode by mutableStateOf(InputMode.None)
@@ -101,6 +116,10 @@ class DecryptUiState {
     var pickedZipName by mutableStateOf<String?>(null)
     var zipEntryNames by mutableStateOf<List<String>>(emptyList())
     var zipScanning by mutableStateOf(false)
+    var pickedFolderUri by mutableStateOf<Uri?>(null)
+    var pickedFolderName by mutableStateOf<String?>(null)
+    var folderEntries by mutableStateOf<List<FolderEntry>>(emptyList())
+    var folderScanning by mutableStateOf(false)
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var zipGrouped by mutableStateOf(false)
@@ -137,6 +156,10 @@ class DecryptUiState {
         pickedZipName = null
         zipEntryNames = emptyList()
         zipScanning = false
+        pickedFolderUri = null
+        pickedFolderName = null
+        folderEntries = emptyList()
+        folderScanning = false
         gamePreview = null
         previewLoading = false
         resetRuntime()
@@ -328,6 +351,10 @@ class DecryptUiState {
         template: String,
         treeUri: Uri,
     ) {
+        if (inputMode == InputMode.Folder) {
+            startFolderBatch(ctx, appScope, service, template, treeUri)
+            return
+        }
         val zipUri = pickedZipUri ?: return
         val zipName = pickedZipName ?: "archive.zip"
         val entryNamesSnapshot = zipEntryNames.toList()
@@ -353,6 +380,39 @@ class DecryptUiState {
             service?.startBatch(items, capturedFormat)
         }
     }
+
+    private fun startFolderBatch(
+        ctx: Context,
+        appScope: CoroutineScope,
+        service: DecryptionService?,
+        template: String,
+        outputTree: Uri,
+    ) {
+        val items = buildBatchItemsForFolder(folderEntries, pickedFolderUri, outputTree, format, template)
+        if (items.isEmpty()) return
+        val capturedFormat = format
+        appScope.launch {
+            ctx.startForegroundService(Intent(ctx, DecryptionService::class.java))
+            service?.startBatch(items, capturedFormat)
+        }
+    }
+
+    fun pickFolder(ctx: Context, appScope: CoroutineScope, treeUri: Uri) {
+        resetForNewInput()
+        singleFileError = null
+        inputMode = InputMode.Folder
+        pickedFolderUri = treeUri
+        pickedFolderName = DocumentFile.fromTreeUri(ctx, treeUri)?.name
+        folderScanning = true
+        appScope.launch {
+            val entries = scanFolder(ctx, treeUri)
+            // Ignore the result if the user picked something else meanwhile.
+            if (pickedFolderUri == treeUri) {
+                folderEntries = entries
+                folderScanning = false
+            }
+        }
+    }
 }
 
 @Composable
@@ -370,6 +430,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var zipEntryNames by state::zipEntryNames
     var zipScanning by state::zipScanning
     val zipEntryCount = zipEntryNames.size
+    val pickedFolderName = state.pickedFolderName
+    val folderEntries = state.folderEntries
+    val folderScanning = state.folderScanning
     var output by state::output
 
     var format by state::format
@@ -414,6 +477,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     val isBatch = when (inputMode) {
         InputMode.Zip -> zipEntryCount > 1
+        InputMode.Folder -> true
         else -> false
     }
 
@@ -470,6 +534,28 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
     }
 
+    val pickSourceFolder = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            // Ask for write too (needed later to delete originals); fall back to read.
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }.onFailure {
+                runCatching {
+                    ctx.contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            state.pickFolder(ctx, appScope, uri)
+        }
+    }
+
     fun startSingleAfterOutputPicked(outUri: Uri) =
         state.startSingleAfterOutputPicked(ctx, appScope, outUri)
 
@@ -514,9 +600,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             }
-            val zipUri = pickedZipUri ?: return@rememberLauncherForActivityResult
-            val totalBytes = batchInputSizeBytes(ctx, zipUri, zipEntryNames)
-            val check = checkFreeSpace(ctx, totalBytes, uri)
+            val totalBytes: Long
+            val check = if (inputMode == InputMode.Folder) {
+                // Files run one at a time: outputs accumulate (~1x each), but the
+                // engine's scratch space is only needed for one file at a time.
+                totalBytes = folderSpaceEstimateBytes(folderEntries, format)
+                checkFreeSpace(ctx, totalBytes, uri, 1.0)
+            } else {
+                val zipUri = pickedZipUri ?: return@rememberLauncherForActivityResult
+                totalBytes = batchInputSizeBytes(ctx, zipUri, zipEntryNames)
+                checkFreeSpace(ctx, totalBytes, uri)
+            }
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
@@ -547,7 +641,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (inputMode != InputMode.Zip) {
+                if (inputMode == InputMode.None || inputMode == InputMode.SingleFile) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -586,7 +680,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         )
                     }
                 }
-                if (inputMode != InputMode.SingleFile) {
+                if (inputMode == InputMode.None || inputMode == InputMode.Zip) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -628,6 +722,59 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                if (inputMode == InputMode.None || inputMode == InputMode.Folder) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { pickSourceFolder.launch(null) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = when {
+                                    inputMode != InputMode.Folder -> stringResource(R.string.batch_pick_folder)
+                                    folderScanning -> "${pickedFolderName ?: "?"}  (scanning…)"
+                                    else -> "${pickedFolderName ?: "?"}  (${folderEntries.size} files)"
+                                },
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (inputMode == InputMode.Folder) {
+                            IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.action_clear),
+                                )
+                            }
+                        }
+                    }
+                    if (folderScanning) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                        )
+                    }
+                    Text(
+                        stringResource(R.string.batch_pick_folder_help),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (inputMode == InputMode.Folder && !folderScanning) {
+                        val skipCount = folderEntries.count { it.alreadyDecrypted == true }
+                        val todoCount = folderEntries.size - skipCount
+                        Text(
+                            text = if (folderEntries.isEmpty())
+                                stringResource(R.string.batch_no_files)
+                            else stringResource(R.string.batch_folder_summary, todoCount, skipCount),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (folderEntries.isEmpty()) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
 
                 if (inputMode == InputMode.SingleFile) {
@@ -688,9 +835,11 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     val canStart = !isRunning &&
                         (batchState?.value !is BatchState.Running) &&
                         !zipScanning &&
+                        !folderScanning &&
                         when (inputMode) {
                             InputMode.SingleFile -> singleFileUri != null
                             InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
+                            InputMode.Folder -> folderEntries.any { it.alreadyDecrypted != true }
                             else -> false
                         }
                     Button(
@@ -755,7 +904,24 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (isBatch) {
+            val doneBatch = batchState?.value as? BatchState.Done
+            if (isBatch && doneBatch != null) {
+                // Summary and buttons stay put; only the results list scrolls.
+                BatchResultsPanel(
+                    state = doneBatch,
+                    modifier = Modifier.weight(1f),
+                    onSave = { launchSaveLog() },
+                    onCopy = {
+                        val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                        cm?.setPrimaryClip(
+                            android.content.ClipData.newPlainText(
+                                "cia3ds batch results",
+                                batchResultsText(doneBatch),
+                            )
+                        )
+                    },
+                )
+            } else if (isBatch) {
                 BatchStateBlock(
                     state = batchState?.value,
                     onCancel = {
@@ -1006,56 +1172,90 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(stringResource(R.string.batch_cancel)) }
         }
-        is BatchState.Done -> {
-            val ok = state.results.count { it.result is DecryptResult.Success }
-            val skipped = state.results.count { it.result is DecryptResult.AlreadyDecrypted }
-            val failed = state.results.size - ok - skipped
+        // Shown by BatchResultsPanel instead.
+        is BatchState.Done -> {}
+    }
+}
+
+@Composable
+private fun BatchResultsPanel(
+    state: BatchState.Done,
+    onSave: () -> Unit,
+    onCopy: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ok = state.results.count { it.result is DecryptResult.Success }
+    val skipped = state.results.count { it.result is DecryptResult.AlreadyDecrypted }
+    val failed = state.results.size - ok - skipped
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 stringResource(R.string.batch_done_summary, ok, skipped, failed),
                 fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
             )
-            state.results.forEach { r ->
-                val color = when (r.result) {
-                    is DecryptResult.Success -> MaterialTheme.colorScheme.onSurface
-                    is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
-                    is DecryptResult.Failure -> MaterialTheme.colorScheme.error
-                }
-                val tag = when (val rr = r.result) {
-                    is DecryptResult.Success -> "ok"
-                    is DecryptResult.AlreadyDecrypted -> "skipped"
-                    is DecryptResult.Failure -> rr.message
-                }
-                Text(
-                    "• ${r.name}: $tag",
-                    color = color,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                val meta = parseMetadata(r.log)
-                val subtitle = formatSubtitle(meta)
-                if (subtitle.isNotEmpty()) {
-                    Text(
-                        "    $subtitle",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                val mismatch = state.requestedFormat.useNcsdRebuild &&
-                    meta.actualFormat == ActualFormat.Cia &&
-                    r.result is DecryptResult.Success
-                if (mismatch) {
-                    Text(
-                        "    " + stringResource(
-                            R.string.single_format_fallback,
-                            state.requestedFormat.extension,
-                        ),
-                        color = MaterialTheme.colorScheme.tertiary,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
+            TextButton(onClick = onSave) { Text(stringResource(R.string.batch_save_log)) }
+            TextButton(onClick = onCopy) { Text(stringResource(R.string.batch_copy_results)) }
+        }
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = true)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(8.dp),
+        ) {
+            items(state.results) { r -> BatchResultRow(r, state.requestedFormat) }
         }
     }
 }
+
+@Composable
+private fun BatchResultRow(r: BatchResult, requestedFormat: OutputFormat) {
+    val color = when (r.result) {
+        is DecryptResult.Success -> MaterialTheme.colorScheme.onSurface
+        is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
+        is DecryptResult.Failure -> MaterialTheme.colorScheme.error
+    }
+    Column(modifier = Modifier.padding(vertical = 2.dp)) {
+        Text(
+            "• ${r.name}: ${resultTag(r.result)}",
+            color = color,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        val meta = parseMetadata(r.log)
+        val subtitle = formatSubtitle(meta)
+        if (subtitle.isNotEmpty()) {
+            Text(
+                "    $subtitle",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        val mismatch = requestedFormat.useNcsdRebuild &&
+            meta.actualFormat == ActualFormat.Cia &&
+            r.result is DecryptResult.Success
+        if (mismatch) {
+            Text(
+                "    " + stringResource(R.string.single_format_fallback, requestedFormat.extension),
+                color = MaterialTheme.colorScheme.tertiary,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+private fun resultTag(result: DecryptResult): String = when (result) {
+    is DecryptResult.Success -> "ok"
+    is DecryptResult.AlreadyDecrypted -> "skipped"
+    is DecryptResult.Failure -> result.message
+}
+
+private fun batchResultsText(state: BatchState.Done): String =
+    state.results.joinToString("\n") { "${it.name}: ${resultTag(it.result)}" }
 
 @Composable
 private fun rememberBoundService(ctx: Context): DecryptionService? {
@@ -1172,13 +1372,120 @@ private fun buildBatchItemsForZip(
         out.add(
             BatchItem(
                 source = BatchSource.ZipEntry(zipUri, entryName),
-                output = outFile.uri,
+                output = BatchOutput.Existing(outFile.uri),
                 displayName = "$zipName / $entryFileName",
                 inputSizeBytes = zipEntrySize(ctx, zipUri, entryName),
             )
         )
     }
     return out
+}
+
+/**
+ * Lists the .cia/.3ds files at the top level of [treeUri] (no subfolders) and
+ * reads each one's header to see whether it's already decrypted. One query for
+ * the listing; one small header read per file.
+ */
+private suspend fun scanFolder(ctx: Context, treeUri: Uri): List<FolderEntry> =
+    withContext(Dispatchers.IO) {
+        val found = mutableListOf<Triple<Uri, String, Long>>()
+        runCatching {
+            val parentId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+            )
+            ctx.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    if (c.getString(3) == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    val lower = name.lowercase()
+                    if (!lower.endsWith(".cia") && !lower.endsWith(".3ds")) continue
+                    val size = if (c.isNull(2)) 0L else c.getLong(2)
+                    found += Triple(DocumentsContract.buildDocumentUriUsingTree(treeUri, id), name, size)
+                }
+            }
+        }.onFailure { Log.w(TAG, "folder scan failed", it) }
+        val engine = runCatching { Cia3ds.get(ctx) }.getOrNull()
+        found.sortedBy { it.second.lowercase() }.map { (uri, name, size) ->
+            FolderEntry(uri, name, size, engine?.isAlreadyDecrypted(uri))
+        }
+    }
+
+/**
+ * One item per file, outputs created by the service only when a file is
+ * actually decrypted. Every item re-checks its header in the service, so a file
+ * that's already decrypted is reported as skipped and gets no output.
+ */
+private fun buildBatchItemsForFolder(
+    entries: List<FolderEntry>,
+    sourceTree: Uri?,
+    outputTree: Uri,
+    format: OutputFormat,
+    template: String,
+): List<BatchItem> {
+    val planned = entries.map { applyTemplate(template, it.name.substringBeforeLast('.'), format) }
+    val usedNames = HashSet<String>()
+    if (sourceTree != null && isSameTree(sourceTree, outputTree)) {
+        // Writing into the source folder: never let an output replace an input.
+        // The one exception is an already-decrypted file that carries a planned
+        // output name, i.e. the result of an earlier run: keeping that name lets
+        // the service see the output exists and skip the input.
+        val plannedLower = planned.mapTo(HashSet()) { it.lowercase() }
+        entries.forEach { e ->
+            val previousOutput = e.alreadyDecrypted == true && e.name.lowercase() in plannedLower
+            if (!previousOutput) usedNames += e.name.lowercase()
+        }
+    }
+    return entries.mapIndexed { i, e ->
+        // Skipped files never write their output, so they don't claim a name.
+        val outName = if (e.alreadyDecrypted == true) planned[i] else uniqueName(planned[i], usedNames)
+        BatchItem(
+            source = BatchSource.Direct(e.uri),
+            output = BatchOutput.CreateInTree(outputTree, outName),
+            displayName = e.name,
+            inputSizeBytes = e.sizeBytes,
+            skipIfAlreadyDecrypted = true,
+        )
+    }
+}
+
+private fun isSameTree(a: Uri, b: Uri): Boolean {
+    if (a.authority != b.authority) return false
+    val idA = runCatching { DocumentsContract.getTreeDocumentId(a) }.getOrNull() ?: return false
+    val idB = runCatching { DocumentsContract.getTreeDocumentId(b) }.getOrNull() ?: return false
+    return idA == idB
+}
+
+/** Two inputs like Game.cia and Game.3ds would map to one output name; number the later one. */
+private fun uniqueName(name: String, used: MutableSet<String>): String {
+    if (used.add(name.lowercase())) return name
+    val stem = name.substringBeforeLast('.')
+    val ext = name.substringAfterLast('.', "")
+    var n = 2
+    while (true) {
+        val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+        if (used.add(candidate.lowercase())) return candidate
+        n++
+    }
+}
+
+/**
+ * Space for a folder batch: every output stays (~1x input each), plus scratch
+ * space for the largest single file, since files are processed one at a time.
+ * Files whose header says they're already decrypted produce no output.
+ */
+private fun folderSpaceEstimateBytes(entries: List<FolderEntry>, format: OutputFormat): Long {
+    val todo = entries.filter { it.alreadyDecrypted != true }
+    val outputs = todo.sumOf { it.sizeBytes }
+    val scratch = todo.maxOfOrNull { e ->
+        ((spaceHeadroomMultiplier(e.name, format) - 1.0) * e.sizeBytes).toLong()
+    } ?: 0L
+    return outputs + scratch
 }
 
 sealed interface PendingSpaceWarning {

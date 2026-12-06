@@ -57,5 +57,12 @@
             android:name=".service.DecryptionService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Native engine runs in its own process so a crash on one file
+             fails that file instead of killing the app. -->
+        <service
+            android:name=".jni.EngineService"
+            android:exported="false"
+            android:process=":engine" />
     </application>
 </manifest>

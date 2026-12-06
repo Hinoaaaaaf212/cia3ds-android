@@ -9,7 +9,9 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.provider.DocumentsContract
 import androidx.core.app.NotificationCompat
+import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptResult
@@ -98,18 +100,36 @@ class DecryptionService : Service() {
                             Uri.fromFile(tmp)
                         }
                     }
-                    when (val space = checkFreeSpace(
+                    fun logLine(line: String) {
+                        currentLog += line
+                        LogStream.append(line)
+                        publish()
+                    }
+
+                    // Folder items: a header-only check lets us skip files that are
+                    // already decrypted without creating (or copying into) an output.
+                    val alreadyDecrypted = item.skipIfAlreadyDecrypted &&
+                        engine.isAlreadyDecrypted(inputUri) == true
+                    // An earlier run's output with this name, already decrypted:
+                    // nothing to redo.
+                    val doneOutput = if (alreadyDecrypted) null
+                        else existingDecryptedOutput(engine, item.output, inputUri)
+                    if (alreadyDecrypted) {
+                        logLine("already decrypted; skipped (no output written)")
+                        DecryptResult.AlreadyDecrypted
+                    } else if (doneOutput != null) {
+                        logLine("output \"$doneOutput\" already exists and is decrypted; skipped")
+                        DecryptResult.AlreadyDecrypted
+                    } else when (val space = checkFreeSpace(
                         this@DecryptionService,
                         item.inputSizeBytes,
-                        item.output,
+                        item.output.spaceCheckUri,
                         spaceHeadroomMultiplier(item.displayName, format),
                     )) {
                         is SpaceCheckResult.Low -> {
                             val err = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available)
                             android.util.Log.e(TAG, err)
-                            currentLog += "ERR: $err"
-                            LogStream.append("ERR: $err")
-                            publish()
+                            logLine("ERR: $err")
                             DecryptResult.Failure(
                                 getString(
                                     R.string.space_low_error,
@@ -119,49 +139,49 @@ class DecryptionService : Service() {
                                 )
                             )
                         }
-                        is SpaceCheckResult.Ok -> {
-                            val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
-                            android.util.Log.i(TAG, msg)
-                            LogStream.append(msg)
-                            runCatching {
-                                engine.decrypt(
-                                    input = inputUri,
-                                    output = item.output,
-                                    format = format,
-                                    originalName = item.displayName,
-                                    progressEmit = { pct, _ ->
-                                        currentPercent = pct
-                                        publish()
-                                    },
-                                    logEmit = { line ->
-                                        currentLog += line
-                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
-                                        publish()
-                                    },
-                                )
-                            }.getOrElse { DecryptResult.Failure(it.message ?: "crash") }
-                        }
-                        SpaceCheckResult.Unknown -> {
-                            val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
-                            android.util.Log.w(TAG, msg)
-                            LogStream.append(msg)
-                            runCatching {
-                                engine.decrypt(
-                                    input = inputUri,
-                                    output = item.output,
-                                    format = format,
-                                    originalName = item.displayName,
-                                    progressEmit = { pct, _ ->
-                                        currentPercent = pct
-                                        publish()
-                                    },
-                                    logEmit = { line ->
-                                        currentLog += line
-                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
-                                        publish()
-                                    },
-                                )
-                            }.getOrElse { DecryptResult.Failure(it.message ?: "crash") }
+                        else -> {
+                            if (space is SpaceCheckResult.Ok) {
+                                val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
+                                android.util.Log.i(TAG, msg)
+                                LogStream.append(msg)
+                            } else {
+                                val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
+                                android.util.Log.w(TAG, msg)
+                                LogStream.append(msg)
+                            }
+                            when (val out = resolveOutput(item.output, inputUri)) {
+                                is OutputResolution.Error -> {
+                                    logLine("ERR: ${out.message}")
+                                    DecryptResult.Failure(out.message)
+                                }
+                                is OutputResolution.Ready -> {
+                                    val result = runCatching {
+                                        engine.decrypt(
+                                            input = inputUri,
+                                            output = out.uri,
+                                            format = format,
+                                            originalName = item.displayName,
+                                            progressEmit = { pct, _ ->
+                                                currentPercent = pct
+                                                publish()
+                                            },
+                                            logEmit = { line ->
+                                                currentLog += line
+                                                if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
+                                                publish()
+                                            },
+                                        )
+                                    }.getOrElse { DecryptResult.Failure(it.message ?: "crash") }
+                                    // Don't leave a partial output behind for outputs
+                                    // this batch created on demand.
+                                    if (result is DecryptResult.Failure && out.createdHere) {
+                                        runCatching {
+                                            DocumentsContract.deleteDocument(contentResolver, out.uri)
+                                        }
+                                    }
+                                    result
+                                }
+                            }
                         }
                     }
                 } finally {
@@ -182,6 +202,55 @@ class DecryptionService : Service() {
             postDoneNotification(results)
         }
     }
+
+    private sealed interface OutputResolution {
+        data class Ready(val uri: Uri, val createdHere: Boolean) : OutputResolution
+        data class Error(val message: String) : OutputResolution
+    }
+
+    /**
+     * For on-demand outputs: the file name, if a file with that name is already
+     * in the output folder and its header says it's decrypted. A file there
+     * that isn't decrypted (e.g. left over from a crash) is replaced as usual.
+     */
+    private suspend fun existingDecryptedOutput(
+        engine: Cia3ds,
+        output: BatchOutput,
+        inputUri: Uri,
+    ): String? {
+        if (output !is BatchOutput.CreateInTree) return null
+        val existing = runCatching {
+            DocumentFile.fromTreeUri(this, output.treeUri)?.findFile(output.fileName)
+        }.getOrNull() ?: return null
+        if (isSameDocument(existing.uri, inputUri)) return null
+        return output.fileName.takeIf { engine.isAlreadyDecrypted(existing.uri) == true }
+    }
+
+    private fun resolveOutput(output: BatchOutput, inputUri: Uri): OutputResolution =
+        when (output) {
+            is BatchOutput.Existing -> OutputResolution.Ready(output.uri, createdHere = false)
+            is BatchOutput.CreateInTree -> runCatching {
+                val dir = DocumentFile.fromTreeUri(this, output.treeUri)
+                    ?: return@runCatching OutputResolution.Error("Could not open the output folder")
+                val existing = dir.findFile(output.fileName)
+                if (existing != null) {
+                    if (isSameDocument(existing.uri, inputUri)) {
+                        return@runCatching OutputResolution.Error(
+                            "Output name \"${output.fileName}\" is the input file itself; " +
+                                "change the naming template or pick a different output folder"
+                        )
+                    }
+                    existing.delete()
+                }
+                val created = dir.createFile("application/octet-stream", output.fileName)
+                    ?: return@runCatching OutputResolution.Error(
+                        "Could not create \"${output.fileName}\" in the output folder"
+                    )
+                OutputResolution.Ready(created.uri, createdHere = true)
+            }.getOrElse {
+                OutputResolution.Error("Could not create output: ${it.message}")
+            }
+        }
 
     private fun extractEntryToTemp(
         zipUri: Uri,
@@ -310,10 +379,40 @@ class DecryptionService : Service() {
 
 data class BatchItem(
     val source: BatchSource,
-    val output: Uri,
+    val output: BatchOutput,
     val displayName: String,
     val inputSizeBytes: Long = 0L,
+    /** Check the header first and skip (without writing output) if already decrypted. */
+    val skipIfAlreadyDecrypted: Boolean = false,
 )
+
+sealed interface BatchOutput {
+    /** Used by the free-space preflight to find the destination volume. */
+    val spaceCheckUri: Uri
+
+    /** Output document created up front by the caller. */
+    data class Existing(val uri: Uri) : BatchOutput {
+        override val spaceCheckUri: Uri get() = uri
+    }
+
+    /**
+     * Created by the service when the item is processed, so skipped items
+     * never leave an output file behind. If a file of the same name already
+     * exists and is decrypted, the item is skipped. Otherwise replaces an existing file of the same
+     * name unless that file is the input itself.
+     */
+    data class CreateInTree(val treeUri: Uri, val fileName: String) : BatchOutput {
+        override val spaceCheckUri: Uri get() = treeUri
+    }
+}
+
+/** True when both URIs name the same document of the same provider. */
+internal fun isSameDocument(a: Uri, b: Uri): Boolean {
+    if (a.authority != b.authority) return false
+    val idA = runCatching { DocumentsContract.getDocumentId(a) }.getOrNull() ?: return false
+    val idB = runCatching { DocumentsContract.getDocumentId(b) }.getOrNull() ?: return false
+    return idA == idB
+}
 
 sealed interface BatchSource {
     data class Direct(val uri: Uri) : BatchSource
