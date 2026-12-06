@@ -46,13 +46,54 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     private external fun nativeCancel()
 
+    private external fun nativeSniffAlreadyDecrypted(inFd: Int): Int
+
     fun version(): String = nativeVersion()
+
+    /**
+     * Reads only the file header. Returns true/false when the header is
+     * recognised, null when it can't be read or isn't a CIA/3DS (the full
+     * engine then decides).
+     */
+    suspend fun isAlreadyDecrypted(input: Uri): Boolean? = withContext(Dispatchers.IO) {
+        runCatching {
+            appCtx.contentResolver.openFileDescriptor(input, "r")?.use { pfd ->
+                when (nativeSniffAlreadyDecrypted(pfd.fd)) {
+                    1 -> true
+                    0 -> false
+                    else -> null
+                }
+            }
+        }.getOrNull()
+    }
 
     fun cancel() {
         runCatching { nativeCancel() }
+        EngineClient.cancel()
     }
 
+    /** Cancels a decrypt running in this process (used inside the engine process). */
+    internal fun cancelInProcess() {
+        runCatching { nativeCancel() }
+    }
+
+    /**
+     * Decrypts in the separate `:engine` process (see [EngineService]), so a
+     * native crash in ctrtool/makerom on a bad file fails that file instead
+     * of killing the app.
+     */
     suspend fun decrypt(
+        input: Uri,
+        output: Uri,
+        format: OutputFormat,
+        originalName: String,
+        progressEmit: (Int, String) -> Unit,
+        logEmit: (String) -> Unit = {},
+    ): DecryptResult = EngineClient.decrypt(
+        appCtx, input, output, format, originalName, progressEmit, logEmit,
+    )
+
+    internal suspend fun decryptInProcess(
         input: Uri,
         output: Uri,
         format: OutputFormat,
@@ -74,8 +115,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
             }
 
         try {
+            var threadError: Throwable? = null
             val rc = suspendCancellableCoroutine<Int> { cont ->
                 val t = Thread({
+                  try {
                     val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
                     val lcb = NativeLogCallback { line ->
                         LogStream.append(line)
@@ -100,11 +143,21 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         scb,
                     )
                     if (cont.isActive) cont.resume(code)
+                  } catch (e: Throwable) {
+                    // An exception here would otherwise kill the process and
+                    // leave the caller waiting forever.
+                    Log.e("Cia3ds", "engine thread threw", e)
+                    threadError = e
+                    if (cont.isActive) cont.resume(RC_THREAD_ERROR)
+                  }
                 }, "cia3ds-engine")
                 t.isDaemon = true
                 t.start()
             }
             when (rc) {
+                RC_THREAD_ERROR -> DecryptResult.Failure(
+                    "Engine error: ${threadError?.javaClass?.simpleName}: ${threadError?.message}"
+                )
                 0 -> DecryptResult.Success
                 10, 11 -> DecryptResult.AlreadyDecrypted
                 12 -> DecryptResult.Failure("Not a recognised CIA/3DS (already decrypted, wrong file type, or corrupt)")
@@ -206,6 +259,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     companion object {
         private const val SEEDDB_ASSET = "seeddb.bin"
+        private const val RC_THREAD_ERROR = -1000
 
         @Volatile private var instance: Cia3ds? = null
 

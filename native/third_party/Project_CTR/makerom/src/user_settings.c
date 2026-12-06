@@ -2,6 +2,18 @@
 #include "version.h"
 #include <errno.h>
 
+/* cia3ds: version.h's VER_MAJOR/VER_MINOR macros (0/19) shadow the
+ * title_ver_index enum (0/1/2) from user_settings.h in this file, so
+ * `titleVersion[VER_MINOR]` wrote titleVersion[19], past the end of a u16[3],
+ * corrupting the settings struct and dropping the minor version. Keep the
+ * app version values for the banner, then drop the macros so the enum wins. */
+static const int kMakeromVerMajor = VER_MAJOR;
+static const int kMakeromVerMinor = VER_MINOR;
+static const int kMakeromVerPatch = VER_PATCH;
+#undef VER_MAJOR
+#undef VER_MINOR
+#undef VER_PATCH
+
 // Private Constants
 static const u32 DEFAULT_STACK_SIZE = 0x1000;
 
@@ -986,7 +998,7 @@ void PrintNoNeedParam(char *arg)
 
 void DisplayBanner(void)
 {
-	printf("%s v%d.%d.%d (C) %s\n", APP_NAME, VER_MAJOR, VER_MINOR, VER_PATCH, AUTHORS);
+	printf("%s v%d.%d.%d (C) %s\n", APP_NAME, kMakeromVerMajor, kMakeromVerMinor, kMakeromVerPatch, AUTHORS);
 	printf("Built: %s %s\n\n", __TIME__, __DATE__);
 }
 

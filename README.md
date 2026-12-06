@@ -54,7 +54,8 @@ with `adb install` or transfer to the device manually.
 
 ## Usage
 
-The app has a single **Decrypt** tab that handles one file or many.
+The app has a single **Decrypt** tab that handles one file, a zip, or a
+whole folder.
 
 ### Single file
 
@@ -80,11 +81,25 @@ Batch jobs run in a foreground service so they survive backgrounding. Zip
 entries are extracted lazily, one at a time, so cache pressure stays low
 even for large archives.
 
+### Folder of files
+
+1. Tap *Choose a folder* and pick a folder containing `.cia`/`.3ds` files.
+   Only files directly in that folder are included, not subfolders.
+2. The app checks each file's header and shows how many need decrypting and
+   how many are already decrypted. Already-decrypted files are skipped and
+   no output is written for them.
+3. Pick the output format, tap *Decrypt all*, and pick an output folder.
+   If a file's output name already exists there and is decrypted (from an
+   earlier run), that file is skipped too, so re-running over a folder only
+   processes what's new. The output folder can be the source folder itself:
+   outputs never replace an input file (they get a ` (2)` suffix instead).
+
 ### Picking from Downloads
 
-Android 11+ blocks granting tree access to the root of `Downloads`. Pick a
-`.zip` file (file picker, not folder) to bypass this, or pick a subfolder
-of Downloads instead of `Downloads` itself.
+Android 11+ blocks granting tree access to the root of `Downloads`, so
+neither *Choose a folder* nor the output-folder picker can use it. Pick a
+subfolder of Downloads instead, or for input, pick a `.zip` file (file
+picker, not folder).
 
 ### Android TV / handhelds
 
